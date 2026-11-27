@@ -1,17 +1,30 @@
-// This script runs in the MAIN world (page context) and intercepts fetch requests
+// Runs in MAIN world. Intercepts fetch/XHR to ChatGPT conversation endpoint.
 (function() {
   if (window.__CHATGPT_INTERCEPTED__) return;
   window.__CHATGPT_INTERCEPTED__ = true;
+
   window.__CHATGPT_MODEL__ = "gpt-5-2";
   window.__CHATGPT_SYSTEM_PROMPT__ = "You are a helpful assistant.";
   window.__CHATGPT_DEVELOPER_PROMPT__ = "";
   window.__CHATGPT_CONVERSATION_MODE__ = null;
   window.__CHATGPT_ENABLED__ = true;
-  
+  window.__CHATGPT_DEBUG__ = false; // set true to see logs
+
+  const log = (...a) => { if (window.__CHATGPT_DEBUG__) console.log('[gpt-interceptor]', ...a); };
+  const warn = (...a) => { if (window.__CHATGPT_DEBUG__) console.warn('[gpt-interceptor]', ...a); };
+
+  const uuid = () =>
+    (crypto.randomUUID?.() ??
+      'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+        const r = (Math.random() * 16) | 0;
+        return (c === 'x' ? r : (r & 3) | 8).toString(16);
+      }));
+
+  // Narrow matcher: only POST to /backend-api/conversation (optionally under /f/)
   function isConversationUrl(url) {
     if (!url) return false;
-    const urlString = url.toString();
-    return urlString.includes('/conversation') && !urlString.includes('/prepare');
+    const s = String(url);
+    return /\/backend-api\/(?:f\/)?conversation(?:\?|$)/.test(s);
   }
 
   function modifyRequestBody(bodyData) {
@@ -19,204 +32,184 @@
     const systemPrompt = window.__CHATGPT_SYSTEM_PROMPT__;
     const developerPrompt = window.__CHATGPT_DEVELOPER_PROMPT__;
     const conversationMode = window.__CHATGPT_CONVERSATION_MODE__;
-    
-    // Modify the model
+
     if (currentModel) {
       bodyData.model = currentModel;
     }
-    
-    // Modify conversation_mode if set
+
     if (conversationMode && bodyData.conversation_mode) {
       bodyData.conversation_mode.kind = conversationMode;
     }
-    
-    // Modify messages array if it exists
+
     if (bodyData.messages && Array.isArray(bodyData.messages)) {
-      bodyData.messages = bodyData.messages.map(msg => {
-        // Modify system message
-        if (msg.author && msg.author.role === 'system') {
-          return {
-            ...msg,
-            content: {
-              ...msg.content,
-              parts: [systemPrompt]
-            }
-          };
-        }
-        
-        // Modify developer message
-        if (msg.author && msg.author.role === 'developer') {
-          return {
-            ...msg,
-            content: {
-              ...msg.content,
-              parts: [developerPrompt]
-            }
-          };
-        }
-        
-        return msg;
-      });
-      
-      // If there's no developer message but we have a developer prompt, add one
+      // Replace existing system/developer messages only when the corresponding
+      // prompt is non-empty (empty string = "leave as-is", not "blank it out").
+      if (systemPrompt) {
+        bodyData.messages = bodyData.messages.map(msg =>
+          msg.author && msg.author.role === 'system'
+            ? { ...msg, content: { ...msg.content, parts: [systemPrompt] } }
+            : msg
+        );
+      }
+
       if (developerPrompt) {
-        const hasDeveloperMsg = bodyData.messages.some(msg => msg.author && msg.author.role === 'developer');
-        if (!hasDeveloperMsg) {
+        bodyData.messages = bodyData.messages.map(msg =>
+          msg.author && msg.author.role === 'developer'
+            ? { ...msg, content: { ...msg.content, parts: [developerPrompt] } }
+            : msg
+        );
+      }
+
+      // Insert developer message if missing
+      if (developerPrompt) {
+        const hasDev = bodyData.messages.some(m => m.author && m.author.role === 'developer');
+        if (!hasDev) {
           bodyData.messages.push({
-            id: crypto.randomUUID(),
+            id: uuid(),
             author: { role: 'developer' },
-            content: {
-              content_type: 'text',
-              parts: [developerPrompt]
-            }
+            content: { content_type: 'text', parts: [developerPrompt] }
           });
         }
       }
-      
-      // If there's no system message but we have a system prompt, add one at the beginning
+
+      // Insert system message if missing
       if (systemPrompt) {
-        const hasSystemMsg = bodyData.messages.some(msg => msg.author && msg.author.role === 'system');
-        if (!hasSystemMsg) {
+        const hasSys = bodyData.messages.some(m => m.author && m.author.role === 'system');
+        if (!hasSys) {
           bodyData.messages.unshift({
-            id: crypto.randomUUID(),
+            id: uuid(),
             author: { role: 'system' },
-            content: {
-              content_type: 'text',
-              parts: [systemPrompt]
-            }
+            content: { content_type: 'text', parts: [systemPrompt] }
           });
         }
       }
     }
-    
+
     return bodyData;
   }
-  
-  // Intercept fetch
+
+  // ---------- fetch ----------
   const originalFetch = window.fetch;
-  window.fetch = async function(...args) {
-    let [input, options] = args;
-    
-    // Skip interception if disabled
+  window.fetch = async function(input, options) {
     if (!window.__CHATGPT_ENABLED__) {
-      return originalFetch.apply(this, [input, options]);
+      return originalFetch.call(this, input, options);
     }
-    
-    // Get URL from input (could be string, URL, or Request)
+
     let url;
-    if (typeof input === 'string') {
-      url = input;
-    } else if (input instanceof URL) {
-      url = input.toString();
-    } else if (input instanceof Request) {
-      url = input.url;
+    if (typeof input === 'string') url = input;
+    else if (input instanceof URL) url = input.toString();
+    else if (input instanceof Request) url = input.url;
+    else if (input && typeof input === 'object' && 'href' in input) url = String(input);
+    else url = String(input);
+
+    if (!isConversationUrl(url)) {
+      return originalFetch.call(this, input, options);
     }
-    
-    if (isConversationUrl(url)) {
-      let body = options?.body;
-      
-      if (!body && input instanceof Request) {
-        try {
-          const cloned = input.clone();
-          body = await cloned.text();
-        } catch (e) {
-          // Could not clone request body
-        }
-      }
-      
-      if (body && typeof body === 'string') {
-        try {
-          let bodyData = JSON.parse(body);
-          bodyData = modifyRequestBody(bodyData);
-          
-          const newBody = JSON.stringify(bodyData);
-          
-          if (input instanceof Request) {
-            const newOptions = {
-              method: input.method,
-              headers: input.headers,
-              body: newBody,
-              mode: input.mode,
-              credentials: input.credentials,
-              cache: input.cache,
-              redirect: input.redirect,
-              referrer: input.referrer,
-              integrity: input.integrity,
-            };
-            return originalFetch.call(this, url, newOptions);
-          } else {
-            options = { ...options, body: newBody };
-          }
-        } catch (e) {
-          // Could not parse body
-        }
+
+    let body = options && options.body;
+    let requestRef = null;
+
+    if (!body && input instanceof Request) {
+      try {
+        requestRef = input;
+        body = await input.clone().text();
+      } catch (e) {
+        warn('could not read Request body', e);
       }
     }
-    
-    return originalFetch.apply(this, [input, options]);
+
+    if (!body || typeof body !== 'string') {
+      return originalFetch.call(this, input, options);
+    }
+
+    let modifiedBody;
+    try {
+      const bodyData = modifyRequestBody(JSON.parse(body));
+      modifiedBody = JSON.stringify(bodyData);
+      log('rewrote fetch', { url, model: bodyData.model, messages: bodyData.messages?.length });
+    } catch (e) {
+      warn('could not parse/rewrite fetch body', e);
+      return originalFetch.call(this, input, options);
+    }
+
+    let response;
+    if (requestRef) {
+      const newRequest = new Request(url, {
+        method: requestRef.method,
+        headers: requestRef.headers,
+        body: modifiedBody,
+        mode: requestRef.mode,
+        credentials: requestRef.credentials,
+        cache: requestRef.cache,
+        redirect: requestRef.redirect,
+        referrer: requestRef.referrer,
+        referrerPolicy: requestRef.referrerPolicy,
+        integrity: requestRef.integrity,
+        keepalive: requestRef.keepalive,
+        signal: requestRef.signal, // <-- preserved (abort works)
+        duplex: 'half'
+      });
+      response = await originalFetch.call(this, newRequest);
+    } else {
+      const newOptions = { ...(options || {}), body: modifiedBody };
+      response = await originalFetch.call(this, input, newOptions);
+    }
+
+    if (!response.ok) {
+      warn('non-OK response', response.status, response.statusText);
+    }
+    return response;
   };
-  
-  // Intercept XMLHttpRequest
+
+  // ---------- XHR ----------
   const originalXHROpen = XMLHttpRequest.prototype.open;
   const originalXHRSend = XMLHttpRequest.prototype.send;
-  
-  XMLHttpRequest.prototype.open = function(...args) {
-    this._url = args[1];
-    this._method = args[0];
-    return originalXHROpen.apply(this, args);
+
+  XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+    try {
+      this._interceptUrl = String(url);
+      this._interceptMethod = String(method);
+    } catch (_) {
+      this._interceptUrl = '';
+    }
+    return originalXHROpen.call(this, method, url, ...rest);
   };
-  
+
   XMLHttpRequest.prototype.send = function(body) {
-    // Skip interception if disabled
-    if (!window.__CHATGPT_ENABLED__) {
+    if (!window.__CHATGPT_ENABLED__ || !isConversationUrl(this._interceptUrl)) {
       return originalXHRSend.call(this, body);
     }
-    
-    if (isConversationUrl(this._url) && body && typeof body === 'string') {
-      try {
-        let bodyData = JSON.parse(body);
-        bodyData = modifyRequestBody(bodyData);
-        body = JSON.stringify(bodyData);
-      } catch (e) {
-        // Could not parse XHR body
-      }
+
+    if (!body || typeof body !== 'string') {
+      if (body) warn('skipping non-string XHR body', typeof body);
+      return originalXHRSend.call(this, body);
     }
-    
+
+    try {
+      const bodyData = modifyRequestBody(JSON.parse(body));
+      body = JSON.stringify(bodyData);
+      log('rewrote XHR', { url: this._interceptUrl, model: bodyData.model });
+    } catch (e) {
+      warn('could not parse/rewrite XHR body', e);
+    }
+
     return originalXHRSend.call(this, body);
   };
-  
-  // Listen for model updates from content script
-  window.addEventListener('chatgpt-update-model', function(e) {
-    if (e.detail && e.detail.model) {
-      window.__CHATGPT_MODEL__ = e.detail.model;
-    }
+
+  // ---------- update listeners ----------
+  window.addEventListener('chatgpt-update-model', e => {
+    if (e.detail && e.detail.model) window.__CHATGPT_MODEL__ = e.detail.model;
   });
-  
-  // Listen for system prompt updates from content script
-  window.addEventListener('chatgpt-update-system-prompt', function(e) {
-    if (e.detail && e.detail.prompt !== undefined) {
-      window.__CHATGPT_SYSTEM_PROMPT__ = e.detail.prompt;
-    }
+  window.addEventListener('chatgpt-update-system-prompt', e => {
+    if (e.detail && e.detail.prompt !== undefined) window.__CHATGPT_SYSTEM_PROMPT__ = e.detail.prompt;
   });
-  
-  // Listen for developer prompt updates from content script
-  window.addEventListener('chatgpt-update-developer-prompt', function(e) {
-    if (e.detail && e.detail.prompt !== undefined) {
-      window.__CHATGPT_DEVELOPER_PROMPT__ = e.detail.prompt;
-    }
+  window.addEventListener('chatgpt-update-developer-prompt', e => {
+    if (e.detail && e.detail.prompt !== undefined) window.__CHATGPT_DEVELOPER_PROMPT__ = e.detail.prompt;
   });
-  
-  // Listen for conversation mode updates from content script
-  window.addEventListener('chatgpt-update-conversation-mode', function(e) {
-    if (e.detail && e.detail.kind !== undefined) {
-      window.__CHATGPT_CONVERSATION_MODE__ = e.detail.kind;
-    }
+  window.addEventListener('chatgpt-update-conversation-mode', e => {
+    if (e.detail && e.detail.kind !== undefined) window.__CHATGPT_CONVERSATION_MODE__ = e.detail.kind;
   });
-  
-  // Listen for enabled/disabled updates from content script
-  window.addEventListener('chatgpt-update-enabled', function(e) {
-    if (e.detail && e.detail.enabled !== undefined) {
-      window.__CHATGPT_ENABLED__ = e.detail.enabled;
-    }
+  window.addEventListener('chatgpt-update-enabled', e => {
+    if (e.detail && e.detail.enabled !== undefined) window.__CHATGPT_ENABLED__ = e.detail.enabled;
   });
 })();
